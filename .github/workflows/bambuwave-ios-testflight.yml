@@ -12,6 +12,11 @@ on:
       release_commit:
         description: Exact private BambuWave commit to release
         required: false
+      runner:
+        description: Mac to build on. GitHub runs short of arm64 Macs at times; the Intel ones have their own queue.
+        type: choice
+        options: [macos-26, macos-26-intel]
+        default: macos-26
       whats_new:
         description: TestFlight What to Test notes
         required: false
@@ -21,7 +26,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: bambuwave-testflight
+  group: bambuwave-testflight-${{ inputs.runner }}
   cancel-in-progress: false
 
 jobs:
@@ -61,7 +66,7 @@ jobs:
 
   build-and-upload:
     if: inputs.mode == 'release'
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 120
     env:
       ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
