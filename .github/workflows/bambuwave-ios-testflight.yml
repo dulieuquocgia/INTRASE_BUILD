@@ -1,0 +1,163 @@
+# Copy kept in the app source: deploy/github-ios-testflight.yml
+name: BambuWave iOS TestFlight
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: release builds the app; register only creates the app ID at Apple
+        type: choice
+        options: [release, register]
+        default: release
+      release_commit:
+        description: Exact private BambuWave commit to release
+        required: false
+      whats_new:
+        description: TestFlight What to Test notes
+        required: false
+        default: 'Thử đăng nhập, xem máy in, thông báo và tiến độ in trên màn hình khóa.'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bambuwave-testflight
+  cancel-in-progress: false
+
+jobs:
+  register-app-id:
+    if: inputs.mode == 'register'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - run: pip3 install --break-system-packages --quiet 'pyjwt[crypto]>=2.8' 'requests>=2.28'
+      - name: Create the app ID if it is not there yet
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        shell: python3 {0}
+        run: |
+          import os, sys, time
+          import jwt, requests
+
+          ID, NAME = "com.bambuwave.app", "BambuWave"
+          now = int(time.time())
+          token = jwt.encode({"iss": os.environ["ASC_ISSUER_ID"], "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"},
+                             os.environ["ASC_KEY_P8"], algorithm="ES256", headers={"kid": os.environ["ASC_KEY_ID"]})
+          api = requests.Session()
+          api.headers["Authorization"] = "Bearer " + token
+          url = "https://api.appstoreconnect.apple.com/v1/bundleIds"
+          found = api.get(url, params={"filter[identifier]": ID, "limit": 200}, timeout=60)
+          found.raise_for_status()
+          # Apple's filter also matches longer identifiers.
+          if any(b["attributes"]["identifier"] == ID for b in found.json()["data"]):
+              print(ID, "is already registered")
+              sys.exit()
+          made = api.post(url, timeout=60, json={"data": {"type": "bundleIds", "attributes": {"identifier": ID, "name": NAME, "platform": "IOS"}}})
+          if made.status_code != 201:
+              sys.exit(f"Apple refused: {made.status_code} " + "; ".join(e.get("detail", "") for e in made.json().get("errors", [])))
+          print("registered", ID)
+
+  build-and-upload:
+    if: inputs.mode == 'release'
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      TEAM_ID: ${{ secrets.TEAM_ID }}
+      BUNDLE_ID: com.bambuwave.app
+      BETA_GROUP: Team (Expo)
+      BETA_LOCALE: vi
+      BUILD_DIR: ${{ github.workspace }}/app/build
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Check out selected private app commit
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: dulieuquocgia/BAMBUWAVE_APP
+          ref: ${{ inputs.release_commit }}
+          ssh-key: ${{ secrets.BAMBUWAVE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: app
+
+      - name: Verify exact source commit
+        env:
+          EXPECTED_RELEASE_COMMIT: ${{ inputs.release_commit }}
+        run: |
+          test "$GITHUB_REF" = 'refs/heads/main'
+          test "$(git rev-parse HEAD)" = "$EXPECTED_RELEASE_COMMIT"
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Select Xcode and verify toolchain
+        run: |
+          sudo xcode-select -s /Applications/Xcode.app/Contents/Developer
+          xcodebuild -version
+          xcodebuild -version | awk '/Xcode/ { split($2,v,"."); if (v[1] < 26 || (v[1] == 26 && v[2] < 4)) exit 1 }'
+
+      - name: Install App Store Connect tooling
+        run: pip3 install --break-system-packages --quiet -r tools/requirements.txt
+
+      - name: Write App Store Connect API key
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          : "${ASC_KEY_ID:?Missing ASC_KEY_ID}" "${ASC_ISSUER_ID:?Missing ASC_ISSUER_ID}" "${TEAM_ID:?Missing TEAM_ID}" "${ASC_KEY_P8:?Missing ASC_KEY_P8}"
+          mkdir -p "$HOME/private_keys"
+          umask 077
+          KEY_PATH="$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s' "$ASC_KEY_P8" > "$KEY_PATH"
+          echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify BambuWave app record
+        run: python3 tools/asc.py find-app --bundle-id "$BUNDLE_ID"
+
+      - name: Install dependencies and validate Expo app
+        run: |
+          npm ci
+          npm run check
+          npx expo-doctor
+
+      - name: Set unique TestFlight build number
+        run: |
+          BUILD_NUMBER=$((1000 + GITHUB_RUN_NUMBER * 10 + GITHUB_RUN_ATTEMPT))
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+          node -e 'const fs=require("fs");const j=JSON.parse(fs.readFileSync("app.json"));j.expo.ios.buildNumber=process.argv[1];fs.writeFileSync("app.json",JSON.stringify(j,null,2)+"\n")' "$BUILD_NUMBER"
+
+      - name: Generate native iOS project
+        env:
+          CI: '1'
+        run: npx expo prebuild --clean --platform ios --no-install
+
+      - name: Install CocoaPods dependencies
+        working-directory: app/ios
+        run: |
+          if ! command -v pod >/dev/null 2>&1; then sudo gem install cocoapods --no-document; fi
+          pod install --repo-update
+
+      - name: Build signed IPA
+        run: deploy/build-ios-github.sh
+
+      - name: Validate and upload to TestFlight
+        run: deploy/upload-testflight-ipa.sh "$(find "$BUILD_DIR/ipa" -maxdepth 1 -name '*.ipa' -print -quit)"
+
+      - name: Wait for Apple processing and distribute
+        env:
+          WHATS_NEW: ${{ inputs.whats_new }}
+        run: |
+          python3 tools/asc.py wait-build --bundle-id "$BUNDLE_ID" --build "$BUILD_NUMBER"
+          python3 tools/asc.py distribute --bundle-id "$BUNDLE_ID" --build "$BUILD_NUMBER" --group "$BETA_GROUP" --locale "$BETA_LOCALE" --whats-new "$WHATS_NEW"
+
+      - name: Remove App Store Connect key
+        if: always()
+        working-directory: ${{ github.workspace }}
+        run: rm -f "$HOME/private_keys/AuthKey_${ASC_KEY_ID}.p8"
+      # The IPA is not kept as an artifact: files of a public runner repository can be downloaded by anyone.
