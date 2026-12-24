@@ -5,10 +5,13 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: release builds the app; register only creates the app ID at Apple
+        description: release builds the app; register only creates the app ID at Apple; certificates lists what build machines left behind
         type: choice
-        options: [release, register]
+        options: [release, register, certificates]
         default: release
+      revoke_sha1:
+        description: "certificates: also revoke this one development certificate that a build machine made"
+        required: false
       release_commit:
         description: Exact private BambuWave commit to release
         required: false
@@ -63,6 +66,29 @@ jobs:
           if made.status_code != 201:
               sys.exit(f"Apple refused: {made.status_code} " + "; ".join(e.get("detail", "") for e in made.json().get("errors", [])))
           print("registered", ID)
+
+  certificates:
+    if: inputs.mode == 'certificates'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      SHA1: ${{ inputs.revoke_sha1 }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: dulieuquocgia/BAMBUWAVE_APP
+          ssh-key: ${{ secrets.BAMBUWAVE_DEPLOY_KEY }}
+          persist-credentials: false
+      - run: pip3 install --break-system-packages --quiet -r tools/requirements.txt
+      - name: List, and revoke the chosen one
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          export ASC_KEY_B64="$(printf '%s' "$ASC_KEY_P8" | base64 -w0)"
+          python3 tools/asc.py list-build-certificates
+          if [ -n "$SHA1" ]; then python3 tools/asc.py revoke-development-certificate --sha1 "$SHA1"; fi
 
   build-and-upload:
     if: inputs.mode == 'release'
